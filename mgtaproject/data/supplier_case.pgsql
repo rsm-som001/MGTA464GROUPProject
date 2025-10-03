@@ -56,3 +56,6 @@ SELECT MIN(supplierid), MAX(supplierid) FROM public.supplier_case;
 
 -- when you export later, it’s fine to order by lowercase too:
 SELECT * FROM public.supplier_case ORDER BY supplierid;
+SELECT *
+FROM public.supplier_case
+ORDER BY supplierid;

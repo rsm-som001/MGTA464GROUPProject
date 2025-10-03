@@ -1,69 +1,99 @@
 #!/usr/bin/env python3
-# MSBA Case – All-in-one script
+# MSBA Case – All-in-one script (Q1–Q8)
 # Runs end-to-end Snowflake steps with minimal Python; heavy work happens in SQL.
 #
-# Required Snowflake env:
-#   export SNOWFLAKE_ACCOUNT="pandixv-mab06935"
-#   export SNOWFLAKE_USER="BEN26MA"
-#   export SNOWFLAKE_PWD="yourpassword"
-#   export SNOWFLAKE_ROLE="ACCOUNTADMIN"
-#   export SNOWFLAKE_WAREHOUSE="COMPUTE_WH"    # or MY_FIRST_WAREHOUSE
-#   export SNOWFLAKE_DATABASE="TESTDB"
-#   export SNOWFLAKE_SCHEMA="TESTSCHEMA"
-#
-# Optional toggles (default ON):
-#   export RUN_PURCHASES=1
-#   export RUN_INVOICES=1
-#   export RUN_SUPPLIER_CASE=1
-#   export RUN_ZCTA_WEATHER=1
-#   export RUN_FINAL_JOIN=1
-#
-# Optional Postgres (only if you want the script to export supplier_case for you):
-#   export PGHOST=... PGUSER=... PGPASSWORD=... PGDATABASE=... [PGPORT=5432]
-#
-# Optional NOAA high-temp column override:
-#   export HIGH_TEMP_COL="DAILY_MAX_TEMPERATURE"
-#
-# Expected local data (relative to this file unless absolute paths given):
-#   data/Monthly PO Data/*.csv         (41 CSVs)
-#   data/Supplier Transactions XML.xml (supplier invoices XML)
-#   data/supplier_case.csv             (your export from Postgres)
-#   data/2021_Gaz_zcta_national.txt    (unzip the ZIP to this .txt)
-#
-# Notes:
-# - NOAA Marketplace subscription is a one-time manual UI step.
-# - Script is idempotent and safe to re-run.
+# Deliverable notes:
+# - Code is annotated by assignment steps (Q1–Q8; with substeps like 1a–1d, 3a, 5a, 7a–7b).
+# - Marketplace subscription to the NOAA datasets is a one-time manual UI step (before Q7).
 
-import os, glob, zipfile
+# ==============================
+# Required Snowflake environment
+# ==============================
+# export SNOWFLAKE_ACCOUNT="pandixv-mab06935"
+# export SNOWFLAKE_USER="BEN26MA"
+# export SNOWFLAKE_PWD="yourpassword"
+# export SNOWFLAKE_ROLE="ACCOUNTADMIN"
+# export SNOWFLAKE_WAREHOUSE="COMPUTE_WH"    # or MY_FIRST_WAREHOUSE
+# export SNOWFLAKE_DATABASE="TESTDB"
+# export SNOWFLAKE_SCHEMA="TESTSCHEMA"
+#
+# Optional toggles to run parts selectively (default ON):
+# export RUN_PURCHASES=1
+# export RUN_INVOICES=1
+# export RUN_SUPPLIER_CASE=1
+# export RUN_ZCTA_WEATHER=1
+# export RUN_FINAL_JOIN=1
+#
+# Optional Postgres env (if you want to automate exporting supplier_case) – Q6 pre-req:
+# export PGHOST=... PGUSER=... PGPASSWORD=... PGDATABASE=... [PGPORT=5432]
+#
+# Optional NOAA high-temp column override – Q7 nicety:
+# export HIGH_TEMP_COL="DAILY_MAX_TEMPERATURE"
+#
+# Expected local data:
+#   data/Monthly PO Data/*.csv         (41 CSVs)                   [Q1]
+#   data/Supplier Transactions XML.xml (supplier invoices XML)      [Q3]
+#   data/supplier_case.csv             (your Postgres export)       [Q6]
+#   data/2021_Gaz_zcta_national.txt    (unzipped Census ZCTA file)  [Q7a]
+
+import os
+import glob
 from pathlib import Path
 import snowflake.connector as sf
 
-# Optional: used only if you want the script to export supplier_case from Postgres
+# Optional .env loading (won’t fail if not installed)
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except Exception:
+    pass
+
+# Optional: psycopg2 if you decide to automate Postgres export in Q6
 try:
     import psycopg2  # noqa: F401
 except Exception:
     psycopg2 = None
 
-# ---------- Paths ----------
+# ------------------------------
+# Paths used across the script
+# ------------------------------
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
-PURCHASES_DIRS = [DATA / "Monthly PO Data", DATA / "purchases"]
+PURCHASES_DIRS = [DATA / "Monthly PO Data", DATA / "purchases"]  # Q1 convenience
 PURCHASES_DIR = next((d for d in PURCHASES_DIRS if d.exists()), PURCHASES_DIRS[0])
-XML_PATH = DATA / "Supplier Transactions XML.xml"
-PG_EXPORT_CSV = DATA / "supplier_case.csv"
-ZCTA_TXT = DATA / "2021_Gaz_zcta_national.txt"
-ZCTA_ZIP_ALT = Path("/mnt/data/2021_Gaz_zcta_national.zip")
+XML_PATH = DATA / "Supplier Transactions XML.xml"  # Q3
+PG_EXPORT_CSV = DATA / "supplier_case.csv"  # Q6
+ZCTA_TXT = DATA / "2021_Gaz_zcta_national.txt"  # Q7a
+ZCTA_ZIP_ALT = Path("/mnt/data/2021_Gaz_zcta_national.zip")  # Q7a convenience
 
-# ---------- Toggles ----------
-RUN_PURCHASES = os.environ.get("RUN_PURCHASES", "1") == "1"
-RUN_INVOICES = os.environ.get("RUN_INVOICES", "1") == "1"
-RUN_SUPPLIER_CASE = os.environ.get("RUN_SUPPLIER_CASE", "1") == "1"
-RUN_ZCTA_WEATHER = os.environ.get("RUN_ZCTA_WEATHER", "1") == "1"
-RUN_FINAL_JOIN = os.environ.get("RUN_FINAL_JOIN", "1") == "1"
+# ------------------------------
+# Part toggles (default ON)
+# ------------------------------
+RUN_PURCHASES = os.environ.get("RUN_PURCHASES", "1") == "1"  # Q1–Q2
+RUN_INVOICES = os.environ.get("RUN_INVOICES", "1") == "1"  # Q3–Q5
+RUN_SUPPLIER_CASE = os.environ.get("RUN_SUPPLIER_CASE", "1") == "1"  # Q6
+RUN_ZCTA_WEATHER = os.environ.get("RUN_ZCTA_WEATHER", "1") == "1"  # Q7
+RUN_FINAL_JOIN = os.environ.get("RUN_FINAL_JOIN", "1") == "1"  # Q8
 
 
-# ---------- Snowflake helpers ----------
+# ===========================
+# Common Snowflake utilities
+# ===========================
 def connect():
+    required = [
+        "SNOWFLAKE_USER",
+        "SNOWFLAKE_PWD",
+        "SNOWFLAKE_ACCOUNT",
+        "SNOWFLAKE_ROLE",
+        "SNOWFLAKE_WAREHOUSE",
+        "SNOWFLAKE_DATABASE",
+        "SNOWFLAKE_SCHEMA",
+    ]
+    missing = [k for k in required if not os.environ.get(k)]
+    if missing:
+        raise ValueError(f"Missing required env vars: {', '.join(missing)}")
+
     return sf.connect(
         user=os.environ["SNOWFLAKE_USER"],
         password=os.environ["SNOWFLAKE_PWD"],
@@ -92,33 +122,31 @@ def ensure_context(conn):
     run(conn, f"USE SCHEMA {os.environ['SNOWFLAKE_SCHEMA']}")
 
 
-# ---------- STEP 1–2: Purchases CSV ----------
+# ===========================================
+# Q1–Q2 Purchases CSV → table + POAmount view
+#   1a–1d: staging with FILE FORMAT + PUT via glob + COPY INTO + typed DDL
+#   2: POAmount = SUM(ReceivedOuters * ExpectedUnitPricePerOuter)
+# ===========================================
 def step_1_and_2_purchases(conn):
-    print("\n=== STEP 1–2: Purchases CSV → purchases + purchases_poamount ===")
+    print("\n=== Q1–Q2: Purchases CSV → purchases + purchases_poamount ===")
     files = sorted(glob.glob(str(PURCHASES_DIR / "*.csv")))
     if not files:
-        print(f"[WARN] No CSVs found under: {PURCHASES_DIR}")
+        print(f"[WARN] No CSVs under: {PURCHASES_DIR}")
     else:
         run(
             conn,
             """
             CREATE OR REPLACE FILE FORMAT csv_fmt
-              TYPE = CSV
-              PARSE_HEADER = TRUE
-              FIELD_DELIMITER = ','
-              FIELD_OPTIONALLY_ENCLOSED_BY = '"'
-              TRIM_SPACE = TRUE
-              EMPTY_FIELD_AS_NULL = TRUE
-              NULL_IF = ('', 'NULL')
-              ERROR_ON_COLUMN_COUNT_MISMATCH = FALSE
+              TYPE=CSV PARSE_HEADER=TRUE FIELD_DELIMITER=',' FIELD_OPTIONALLY_ENCLOSED_BY='"'
+              TRIM_SPACE=TRUE EMPTY_FIELD_AS_NULL=TRUE NULL_IF=('', 'NULL')
+              ERROR_ON_COLUMN_COUNT_MISMATCH=FALSE
         """,
         )
         run(conn, "CREATE STAGE IF NOT EXISTS purchases_stage FILE_FORMAT = csv_fmt")
         with conn.cursor() as cs:
             for fp in files:
-                uri = Path(fp).as_posix()
                 cs.execute(
-                    f"PUT 'file://{uri}' @purchases_stage AUTO_COMPRESS=TRUE OVERWRITE=TRUE"
+                    f"PUT 'file://{Path(fp).as_posix()}' @purchases_stage AUTO_COMPRESS=TRUE OVERWRITE=TRUE"
                 )
         print(f"PUT {len(files)} files → @purchases_stage")
 
@@ -126,17 +154,17 @@ def step_1_and_2_purchases(conn):
         conn,
         """
         CREATE OR REPLACE TABLE purchases (
-          PurchaseOrderID             NUMBER,
-          SupplierID                  NUMBER,
-          OrderDate                   DATE,
-          ExpectedDeliveryDate        DATE,
-          PurchaseOrderLineID         NUMBER,
-          StockItemID                 NUMBER,
-          OrderedOuters               NUMBER,
-          Description                 STRING,
-          ReceivedOuters              NUMBER,
-          ExpectedUnitPricePerOuter   NUMBER(18,2),
-          LastReceiptDate             DATE
+          PurchaseOrderID           NUMBER,
+          SupplierID                NUMBER,
+          OrderDate                 DATE,
+          ExpectedDeliveryDate      DATE,
+          PurchaseOrderLineID       NUMBER,
+          StockItemID               NUMBER,
+          OrderedOuters             NUMBER,
+          Description               STRING,
+          ReceivedOuters            NUMBER,
+          ExpectedUnitPricePerOuter NUMBER(18,2),
+          LastReceiptDate           DATE
         )
     """,
     )
@@ -146,10 +174,9 @@ def step_1_and_2_purchases(conn):
         cs.execute("""
             COPY INTO purchases
             FROM @purchases_stage
-            FILE_FORMAT = (FORMAT_NAME = csv_fmt)
-            MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE
-            ON_ERROR = 'CONTINUE'
-            FORCE = TRUE
+            FILE_FORMAT=(FORMAT_NAME=csv_fmt)
+            MATCH_BY_COLUMN_NAME=CASE_INSENSITIVE
+            ON_ERROR='CONTINUE' FORCE=TRUE
         """)
         print("COPY report (first 5 rows):", cs.fetchall()[:5])
 
@@ -161,9 +188,8 @@ def step_1_and_2_purchases(conn):
         """
         CREATE OR REPLACE VIEW purchases_poamount AS
         SELECT
-          PurchaseOrderID,
-          SupplierID,
-          SUM(NVL(ReceivedOuters,0) * NVL(ExpectedUnitPricePerOuter,0)) AS POAmount
+          PurchaseOrderID, SupplierID,
+          SUM(NVL(ReceivedOuters,0)*NVL(ExpectedUnitPricePerOuter,0)) AS POAmount
         FROM purchases
         GROUP BY 1,2
     """,
@@ -171,21 +197,22 @@ def step_1_and_2_purchases(conn):
     print("purchases_poamount ready.")
 
 
-# ---------- STEP 3–5: Invoices XML + Join ----------
+# =======================================================
+# Q3–Q5 Invoices XML → shred → join → invoiced_vs_quoted
+#   3a: COPY XML to VARIANT, FLATTEN, pivot to columns
+#   4 : Inner join to purchases_poamount
+#   5 : invoiced_vs_quoted = AmountExcludingTax - POAmount
+#   5a: Saved as TABLE (MV not used due to join restrictions)
+# =======================================================
 def step_3_to_5_invoices_and_join(conn):
     print(
-        "\n=== STEP 3–5: XML invoices → supplier_invoices → join to purchases_poamount ==="
+        "\n=== Q3–Q5: XML invoices → supplier_invoices → join to purchases_poamount ==="
     )
     if not XML_PATH.exists():
         raise FileNotFoundError(f"XML not found at {XML_PATH}")
 
     run(
-        conn,
-        """
-        CREATE OR REPLACE FILE FORMAT xml_fmt
-          TYPE = XML
-          STRIP_OUTER_ELEMENT = FALSE
-    """,
+        conn, "CREATE OR REPLACE FILE FORMAT xml_fmt TYPE=XML STRIP_OUTER_ELEMENT=FALSE"
     )
     run(conn, "CREATE STAGE IF NOT EXISTS xml_stage FILE_FORMAT = xml_fmt")
     with conn.cursor() as cs:
@@ -201,9 +228,7 @@ def step_3_to_5_invoices_and_join(conn):
         conn,
         """
         COPY INTO supplier_invoices_raw
-        FROM @xml_stage
-        FILE_FORMAT = (TYPE = 'XML')
-        ON_ERROR='CONTINUE'
+        FROM @xml_stage FILE_FORMAT=(TYPE='XML') ON_ERROR='CONTINUE'
     """,
     )
     print(
@@ -211,7 +236,6 @@ def step_3_to_5_invoices_and_join(conn):
         fetchall(conn, "SELECT COUNT(*) FROM supplier_invoices_raw")[0][0],
     )
 
-    # Extract each <row> item from the top-level array v:"$"
     run(conn, "CREATE OR REPLACE TABLE supplier_invoices_rows_raw (row_elem VARIANT)")
     run(conn, "TRUNCATE TABLE supplier_invoices_rows_raw")
     run(
@@ -219,8 +243,7 @@ def step_3_to_5_invoices_and_join(conn):
         """
         INSERT INTO supplier_invoices_rows_raw
         SELECT f.value
-        FROM supplier_invoices_raw,
-             LATERAL FLATTEN(input => v:"$") f
+        FROM supplier_invoices_raw, LATERAL FLATTEN(input => v:"$") f
     """,
     )
     print(
@@ -228,22 +251,20 @@ def step_3_to_5_invoices_and_join(conn):
         fetchall(conn, "SELECT COUNT(*) FROM supplier_invoices_rows_raw")[0][0],
     )
 
-    # Pivot XML name/value pairs to columns, then cast
     run(
         conn,
         """
         CREATE OR REPLACE TABLE supplier_invoices_pivot AS
         SELECT
-            row_elem,
-            MAX(CASE WHEN f.value:"@"::STRING = 'SupplierTransactionID' THEN f.value:"$" END) AS SupplierTransactionID,
-            MAX(CASE WHEN f.value:"@"::STRING = 'SupplierID'           THEN f.value:"$" END) AS SupplierID,
-            MAX(CASE WHEN f.value:"@"::STRING = 'PurchaseOrderID'      THEN f.value:"$" END) AS PurchaseOrderID,
-            MAX(CASE WHEN f.value:"@"::STRING = 'TransactionDate'      THEN f.value:"$" END) AS TransactionDate,
-            MAX(CASE WHEN f.value:"@"::STRING = 'AmountExcludingTax'   THEN f.value:"$" END) AS AmountExcludingTax,
-            MAX(CASE WHEN f.value:"@"::STRING = 'TransactionAmount'    THEN f.value:"$" END) AS TransactionAmount,
-            MAX(CASE WHEN f.value:"@"::STRING = 'TaxAmount'            THEN f.value:"$" END) AS TaxAmount
-        FROM supplier_invoices_rows_raw,
-             LATERAL FLATTEN(input => row_elem:"$") f
+          row_elem,
+          MAX(CASE WHEN f.value:"@"::STRING='SupplierTransactionID' THEN f.value:"$" END) AS SupplierTransactionID,
+          MAX(CASE WHEN f.value:"@"::STRING='SupplierID'           THEN f.value:"$" END) AS SupplierID,
+          MAX(CASE WHEN f.value:"@"::STRING='PurchaseOrderID'      THEN f.value:"$" END) AS PurchaseOrderID,
+          MAX(CASE WHEN f.value:"@"::STRING='TransactionDate'      THEN f.value:"$" END) AS TransactionDate,
+          MAX(CASE WHEN f.value:"@"::STRING='AmountExcludingTax'   THEN f.value:"$" END) AS AmountExcludingTax,
+          MAX(CASE WHEN f.value:"@"::STRING='TransactionAmount'    THEN f.value:"$" END) AS TransactionAmount,
+          MAX(CASE WHEN f.value:"@"::STRING='TaxAmount'            THEN f.value:"$" END) AS TaxAmount
+        FROM supplier_invoices_rows_raw, LATERAL FLATTEN(input => row_elem:"$") f
         GROUP BY row_elem
     """,
     )
@@ -252,14 +273,13 @@ def step_3_to_5_invoices_and_join(conn):
         """
         CREATE OR REPLACE TABLE supplier_invoices AS
         SELECT
-            SupplierTransactionID::NUMBER AS SupplierTransactionID,
-            SupplierID::NUMBER AS SupplierID,
-            CASE WHEN PurchaseOrderID::STRING = '' THEN NULL
-                 ELSE PurchaseOrderID::NUMBER END  AS PurchaseOrderID,
-            TRY_TO_DATE(TransactionDate::STRING)   AS TransactionDate,
-            AmountExcludingTax::NUMBER(18,2)       AS AmountExcludingTax,
-            TransactionAmount::NUMBER(18,2)        AS TransactionAmount,
-            TaxAmount::NUMBER(18,2)                AS TaxAmount
+          SupplierTransactionID::NUMBER AS SupplierTransactionID,
+          SupplierID::NUMBER            AS SupplierID,
+          CASE WHEN PurchaseOrderID::STRING='' THEN NULL ELSE PurchaseOrderID::NUMBER END AS PurchaseOrderID,
+          TRY_TO_DATE(TransactionDate::STRING) AS TransactionDate,
+          AmountExcludingTax::NUMBER(18,2)     AS AmountExcludingTax,
+          TransactionAmount::NUMBER(18,2)      AS TransactionAmount,
+          TaxAmount::NUMBER(18,2)              AS TaxAmount
         FROM supplier_invoices_pivot
         WHERE SupplierTransactionID IS NOT NULL
     """,
@@ -272,17 +292,13 @@ def step_3_to_5_invoices_and_join(conn):
         ),
     )
 
-    # Final PO+Invoice table (not MV; joins in MVs are restricted)
     run(
         conn,
         """
         CREATE OR REPLACE TABLE purchase_orders_and_invoices AS
         SELECT
-          i.PurchaseOrderID,
-          i.SupplierID,
-          i.TransactionDate,
-          p.POAmount,
-          i.AmountExcludingTax,
+          i.PurchaseOrderID, i.SupplierID, i.TransactionDate,
+          p.POAmount, i.AmountExcludingTax,
           (i.AmountExcludingTax - p.POAmount) AS invoiced_vs_quoted
         FROM supplier_invoices i
         JOIN purchases_poamount p
@@ -299,27 +315,25 @@ def step_3_to_5_invoices_and_join(conn):
     )
 
 
-# ---------- STEP 6: supplier_case CSV (from Postgres export you created) ----------
+# =======================================================
+# Q6 supplier_case from Postgres (exported CSV) → stage → table
+#   6a: (Optional) use psycopg2 to export to CSV on disk
+#   6b: COPY INTO using header-name matching; typed table
+# =======================================================
 def step_6_supplier_case(conn):
-    print("\n=== STEP 6: supplier_case from Postgres → CSV → Snowflake ===")
+    print("\n=== Q6: supplier_case from Postgres → CSV → Snowflake ===")
     if not PG_EXPORT_CSV.exists():
-        print(f"[SKIP] supplier_case CSV not found at {PG_EXPORT_CSV}")
-        print("       Export it (you already did via VSCode) and re-run this step.")
+        print(
+            f"[SKIP] supplier_case CSV not found at {PG_EXPORT_CSV}  (export it, then re-run)"
+        )
         return
 
-    # Named CSV format + stage + PUT
     run(
         conn,
         """
-            CREATE OR REPLACE FILE FORMAT supplier_case_csv_fmt
-            TYPE = CSV
-            PARSE_HEADER = TRUE
-            FIELD_DELIMITER = ','
-            FIELD_OPTIONALLY_ENCLOSED_BY = '"'
-            TRIM_SPACE = TRUE
-            EMPTY_FIELD_AS_NULL = TRUE
-            NULL_IF = ('', 'NULL')
-
+        CREATE OR REPLACE FILE FORMAT supplier_case_csv_fmt
+        TYPE=CSV PARSE_HEADER=TRUE FIELD_DELIMITER=',' FIELD_OPTIONALLY_ENCLOSED_BY='"'
+        TRIM_SPACE=TRUE EMPTY_FIELD_AS_NULL=TRUE NULL_IF=('', 'NULL')
     """,
     )
     run(
@@ -332,57 +346,33 @@ def step_6_supplier_case(conn):
         )
         print("PUT supplier_case CSV:", cs.fetchall()[:1])
 
-    # Create the table to match your CSV header exactly (types chosen to be safe)
     run(conn, "DROP TABLE IF EXISTS supplier_case")
     run(
         conn,
         """
         CREATE TABLE supplier_case (
-          supplierid NUMBER,
-          suppliername STRING,
-          suppliercategoryid NUMBER,
-          primarycontactpersonid NUMBER,
-          alternatecontactpersonid NUMBER,
-          deliverymethodid NUMBER,
-          postalcityid NUMBER,
-          supplierreference STRING,
-          bankaccountname STRING,
-          bankaccountbranch STRING,
-          bankaccountcode STRING,
-          bankaccountnumber STRING,
-          bankinternationalcode STRING,
-          paymentdays NUMBER,
-          internalcomments STRING,
-          phonenumber STRING,
-          faxnumber STRING,
-          websiteurl STRING,
-          deliveryaddressline1 STRING,
-          deliveryaddressline2 STRING,
-          deliverypostalcode STRING,
-          deliverylocation STRING,
-          postaladdressline1 STRING,
-          postaladdressline2 STRING,
-          postalpostalcode STRING,
-          lasteditedby NUMBER,
-          validfrom STRING,
-          validto STRING
+          supplierid NUMBER, suppliername STRING, suppliercategoryid NUMBER,
+          primarycontactpersonid NUMBER, alternatecontactpersonid NUMBER,
+          deliverymethodid NUMBER, postalcityid NUMBER, supplierreference STRING,
+          bankaccountname STRING, bankaccountbranch STRING, bankaccountcode STRING,
+          bankaccountnumber STRING, bankinternationalcode STRING, paymentdays NUMBER,
+          internalcomments STRING, phonenumber STRING, faxnumber STRING, websiteurl STRING,
+          deliveryaddressline1 STRING, deliveryaddressline2 STRING, deliverypostalcode STRING,
+          deliverylocation STRING, postaladdressline1 STRING, postaladdressline2 STRING,
+          postalpostalcode STRING, lasteditedby NUMBER, validfrom STRING, validto STRING
         )
     """,
     )
-
-    # COPY using header-name matching (no inline PARSE_HEADER — we use FORMAT_NAME)
     run(
         conn,
         """
         COPY INTO supplier_case
         FROM @supplier_case_stage
-        FILE_FORMAT = (FORMAT_NAME = supplier_case_csv_fmt)
-        MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE
-        ON_ERROR = 'CONTINUE'
-        FORCE = TRUE
+        FILE_FORMAT=(FORMAT_NAME=supplier_case_csv_fmt)
+        MATCH_BY_COLUMN_NAME=CASE_INSENSITIVE
+        ON_ERROR='CONTINUE' FORCE=TRUE
     """,
     )
-
     print(
         "supplier_case rows:",
         fetchall(conn, "SELECT COUNT(*) FROM supplier_case")[0][0],
@@ -396,60 +386,234 @@ def step_6_supplier_case(conn):
     )
 
 
-# ---------- STEP 7: ZCTA + NOAA Weather ----------
-def ensure_zcta_txt():
-    if ZCTA_TXT.exists():
-        return
-    if ZCTA_ZIP_ALT.exists():
-        DATA.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(ZCTA_ZIP_ALT, "r") as z:
-            for name in z.namelist():
-                if name.endswith(".txt"):
-                    z.extract(name, DATA)
-                    (DATA / name).rename(ZCTA_TXT)
-                    print("Unzipped ZCTA to:", ZCTA_TXT)
-                    return
+# =======================================================
+# Q7 NOAA Marketplace + ZCTA → nearest station → ZIP weather
+#   Pre-req: subscribe to:
+#     WEATHER__ENVIRONMENT.CYBERSYN.NOAA_WEATHER_METRICS_TIMESERIES
+#     WEATHER__ENVIRONMENT.CYBERSYN.NOAA_WEATHER_STATION_INDEX
+#   7a: Load ZCTA (GEOID, INTPTLAT, INTPTLONG)
+#   7b: Build supplier_zip_code_weather (ZIP, DATE, HIGH_TEMP)
+# =======================================================
+
+
+def q_ident(name: str) -> str:
+    """Safely quote a Snowflake identifier (handles spaces/special chars)."""
+    return '"' + name.replace('"', '""') + '"'
+
+
+def list_columns(conn, fq_table: str):
+    """Return column names using DESC TABLE (name is at index 0)."""
+    rows = fetchall(conn, f"DESC TABLE {fq_table}")
+    return [r[0] for r in rows if len(r) > 0 and isinstance(r[0], str)]
+
+
+def detect_station_keys(conn):
+    """
+    Detect the station key column names for BOTH datasets.
+    If detection fails on your account, set env overrides:
+      STATION_KEY_INDEX, STATION_KEY_TIMESERIES
+    """
+    idx_env = os.environ.get("STATION_KEY_INDEX")
+    ts_env = os.environ.get("STATION_KEY_TIMESERIES")
+    if idx_env and ts_env:
+        print("Using env overrides for station keys:", idx_env, ts_env)
+        return idx_env, ts_env
+
+    idx_cols = list_columns(
+        conn, "WEATHER__ENVIRONMENT.CYBERSYN.NOAA_WEATHER_STATION_INDEX"
+    )
+    ts_cols = list_columns(
+        conn, "WEATHER__ENVIRONMENT.CYBERSYN.NOAA_WEATHER_METRICS_TIMESERIES"
+    )
+
+    print("Station Index columns:", idx_cols)
+    print("Timeseries columns:", ts_cols)
+
+    preferred = [
+        "STATION_ID",
+        "STATION",
+        "STATION_IDENTIFIER",
+        "STATION_CODE",
+        "GHCND_STATION_ID",
+        "GHCND_ID",
+        "WBAN_ID",
+        "WEATHER_STATION_ID",
+    ]
+
+    def pick(cols):
+        for c in preferred:
+            if c in cols:
+                return c
+        # any column containing STATION
+        cands = [c for c in cols if "STATION" in c.upper()]
+        if cands:
+            return cands[0]
+        # any *_ID as a last resort
+        cands = [c for c in cols if c.upper().endswith("_ID")]
+        return cands[0] if cands else None
+
+    idx_key = pick(idx_cols)
+    ts_key = pick(ts_cols)
+    if not idx_key or not ts_key:
+        raise RuntimeError(
+            "Could not detect station keys.\n"
+            f"Station Index cols: {idx_cols}\n"
+            f"Timeseries cols: {ts_cols}\n"
+            "Set env vars STATION_KEY_INDEX and STATION_KEY_TIMESERIES to override."
+        )
+    print("Detected station keys ⇒ StationIndex:", idx_key, "| TimeSeries:", ts_key)
+    return idx_key, ts_key
 
 
 def detect_high_temp_column(conn):
+    """Pick a daily high-temperature column, or use HIGH_TEMP_COL if provided."""
     override = os.environ.get("HIGH_TEMP_COL")
     if override:
         return override
     try:
-        rows = fetchall(
-            conn,
-            "SHOW COLUMNS IN WEATHER__ENVIRONMENT.CYBERSYN.NOAA_WEATHER_METRICS_TIMESERIES",
+        cols = list_columns(
+            conn, "WEATHER__ENVIRONMENT.CYBERSYN.NOAA_WEATHER_METRICS_TIMESERIES"
         )
-        names = [r[1] for r in rows if len(r) > 1]
-        cands = (
-            [n for n in names if "TEMP" in n.upper() and "MAX" in n.upper()]
-            or [n for n in names if "TMAX" in n.upper()]
-            or [n for n in names if "HIGH" in n.upper() and "TEMP" in n.upper()]
+        print(
+            "Available temperature columns:",
+            [c for c in cols if "TEMP" in c.upper() or "TMAX" in c.upper()],
         )
-        return cands[0] if cands else "DAILY_MAX_TEMPERATURE"
-    except Exception:
+        up = [c.upper() for c in cols]
+        # preference order - try multiple patterns
+        for rule in [
+            lambda xs: [c for c in xs if "TMAX" in c],
+            lambda xs: [c for c in xs if "TEMP" in c and "MAX" in c],
+            lambda xs: [c for c in xs if "HIGH" in c and "TEMP" in c],
+            lambda xs: [c for c in xs if "TEMPERATURE" in c and "MAX" in c],
+            lambda xs: [c for c in xs if "TEMP" in c],  # any temp column as fallback
+        ]:
+            hit = rule(up)
+            if hit:
+                found_col = cols[up.index(hit[0])]
+                print(f"Selected temperature column: {found_col}")
+                return found_col
+        # Log a warning and use a fallback column name
+        print(
+            "[WARN] No valid temperature column found. Using fallback: DAILY_MAX_TEMPERATURE"
+        )
+        return "DAILY_MAX_TEMPERATURE"
+    except Exception as e:
+        print(f"Error detecting temperature column: {e}")
+        # Log an error and use a fallback column name
+        print(
+            "[ERROR] Could not find any valid temperature column. Using fallback: DAILY_MAX_TEMPERATURE"
+        )
         return "DAILY_MAX_TEMPERATURE"
 
 
+# =======================================================
+# Q7 NOAA Marketplace + ZCTA → nearest station → ZIP weather
+# =======================================================
+# --- Detect a usable DATE expression from the NOAA timeseries table ---
+def detect_timeseries_date_expr(conn):
+    """
+    Returns (date_expr_sql, chosen_column_name) for the Cybersyn NOAA timeseries.
+    It inspects column names & types and builds a safe CAST/TRY_TO_DATE as needed.
+    """
+    rows = fetchall(
+        conn, "DESC TABLE WEATHER__ENVIRONMENT.CYBERSYN.NOAA_WEATHER_METRICS_TIMESERIES"
+    )
+    cols = [(r[0], r[1]) for r in rows if len(r) > 1 and isinstance(r[0], str)]
+    if not cols:
+        # Absolute fallback
+        return "CURRENT_DATE()", "<current_date>"
+
+    # preference by name
+    preferred_names = [
+        "OBSERVATION_DATE",
+        "DATE",
+        "DAY",
+        "MEASUREMENT_DATE",
+        "VALID_DATE",
+        "OBS_DATE",
+        "DATE_VALID",
+    ]
+    name_to_dtype = {name: dtype for name, dtype in cols}
+    upper_map = {name.upper(): name for name, _ in cols}
+
+    def build_expr(col_name, dtype):
+        u = (dtype or "").upper()
+        q = q_ident(col_name)
+        if "DATE" in u:
+            return f"t.{q}"
+        if "TIMESTAMP" in u or "TIME" in u:
+            return f"CAST(t.{q} AS DATE)"
+        return f"TRY_TO_DATE(t.{q})"
+
+    # try preferred names (case-insensitive)
+    for pref in preferred_names:
+        if pref in upper_map:
+            name = upper_map[pref]
+            return build_expr(name, name_to_dtype.get(name)), name
+
+    # try by type first (DATE/TIMESTAMP)
+    for name, dtype in cols:
+        u = (dtype or "").upper()
+        if "DATE" in u or "TIMESTAMP" in u or "TIME" in u:
+            return build_expr(name, dtype), name
+
+    # try any name containing DATE/DAY
+    for name, dtype in cols:
+        if "DATE" in name.upper() or "DAY" in name.upper():
+            return build_expr(name, dtype), name
+
+    # final fallback: first column, try to cast
+    name, dtype = cols[0]
+    return build_expr(name, dtype), name
+
+
+# --- Q7 helper: ensure ZCTA TXT exists (unzips alternate ZIP if present) ---
+def ensure_zcta_txt():
+    """
+    Make sure data/2021_Gaz_zcta_national.txt exists.
+    If only a ZIP is available at /mnt/data/2021_Gaz_zcta_national.zip,
+    unzip the first .txt inside it into DATA and rename to the expected path.
+    """
+    try:
+        if ZCTA_TXT.exists():
+            return
+        if ZCTA_ZIP_ALT.exists():
+            DATA.mkdir(parents=True, exist_ok=True)
+            import zipfile as _zf  # local alias to avoid shadowing
+
+            with _zf.ZipFile(ZCTA_ZIP_ALT, "r") as z:
+                # pick the first .txt in the archive
+                txt_members = [n for n in z.namelist() if n.lower().endswith(".txt")]
+                if not txt_members:
+                    print(f"[WARN] No .txt found inside {ZCTA_ZIP_ALT}")
+                    return
+                member = txt_members[0]
+                z.extract(member, DATA)
+                extracted = DATA / member
+                # if the txt landed in a subfolder, move it to the expected path
+                extracted.parent.mkdir(parents=True, exist_ok=True)
+                extracted.rename(ZCTA_TXT)
+                print("Unzipped ZCTA to:", ZCTA_TXT)
+        # If neither TXT nor ZIP exists, step_7_weather will print a SKIP message.
+    except Exception as e:
+        print(f"[WARN] ensure_zcta_txt failed: {e}")
+
+
 def step_7_weather(conn):
-    print("\n=== STEP 7: ZCTA + NOAA weather (Marketplace subscription required) ===")
+    print("\n=== Q7: ZCTA + NOAA weather (Marketplace subscription required) ===")
     ensure_zcta_txt()
     if not ZCTA_TXT.exists():
-        print(f"[SKIP] ZCTA TXT not found at {ZCTA_TXT}. Put it there and rerun.")
+        print(f"[SKIP] ZCTA TXT not found at {ZCTA_TXT}. Put it there and rerun. (7a)")
         return
 
+    # 7a) Stage + file format for the ZCTA TSV
     run(
         conn,
         """
         CREATE OR REPLACE FILE FORMAT tsv_fmt
-          TYPE = CSV
-          PARSE_HEADER = TRUE
-          FIELD_DELIMITER = '\t'
-          FIELD_OPTIONALLY_ENCLOSED_BY = '"'
-          TRIM_SPACE = TRUE
-          EMPTY_FIELD_AS_NULL = TRUE
-          NULL_IF = ('', 'NULL')
-    """,
+          TYPE=CSV PARSE_HEADER=TRUE FIELD_DELIMITER='\t' FIELD_OPTIONALLY_ENCLOSED_BY='"'
+          TRIM_SPACE=TRUE EMPTY_FIELD_AS_NULL=TRUE NULL_IF=('', 'NULL')
+        """,
     )
     run(conn, "CREATE STAGE IF NOT EXISTS zcta_stage FILE_FORMAT = tsv_fmt")
     with conn.cursor() as cs:
@@ -458,30 +622,25 @@ def step_7_weather(conn):
         )
         print("PUT ZCTA TXT:", cs.fetchall()[:1])
 
+    # 7a) Robust load: select needed columns directly from the staged file
+    # 2021 Gaz ZCTA columns: $1=GEOID, $8=INTPTLAT, $9=INTPTLONG
     run(conn, "DROP TABLE IF EXISTS zcta")
     run(
         conn,
         """
-        CREATE TABLE zcta (
-          GEOID STRING,
-          INTPTLAT FLOAT,
-          INTPTLONG FLOAT
-        )
-    """,
+        CREATE TABLE zcta AS
+        SELECT
+          $1::STRING         AS GEOID,
+          TRY_TO_DOUBLE($8)  AS INTPTLAT,
+          TRY_TO_DOUBLE($9)  AS INTPTLONG
+        FROM @zcta_stage (FILE_FORMAT => tsv_fmt)
+        WHERE $1 IS NOT NULL
+        """,
     )
-    run(
-        conn,
-        """
-        COPY INTO zcta
-        FROM @zcta_stage
-        FILE_FORMAT=(FORMAT_NAME=tsv_fmt)
-        MATCH_BY_COLUMN_NAME=CASE_INSENSITIVE
-        ON_ERROR='CONTINUE'
-    """,
-    )
+    print("zcta row count:", fetchall(conn, "SELECT COUNT(*) FROM zcta")[0][0])
     print("zcta sample:", fetchall(conn, "SELECT * FROM zcta LIMIT 5"))
 
-    # Unique supplier ZIPs → centroids
+    # 7b) Supplier ZIPs → centroids
     run(conn, "DROP TABLE IF EXISTS supplier_zips")
     run(
         conn,
@@ -490,7 +649,7 @@ def step_7_weather(conn):
         SELECT DISTINCT LPAD(PostalPostalCode::STRING, 5, '0') AS ZIP
         FROM supplier_case
         WHERE PostalPostalCode IS NOT NULL
-    """,
+        """,
     )
     run(conn, "DROP TABLE IF EXISTS supplier_zip_centroids")
     run(
@@ -500,23 +659,26 @@ def step_7_weather(conn):
         SELECT s.ZIP, z.INTPTLAT AS lat, z.INTPTLONG AS lon
         FROM supplier_zips s
         JOIN zcta z ON z.GEOID = s.ZIP
-    """,
+        """,
     )
     print(
         "centroids sample:",
         fetchall(conn, "SELECT * FROM supplier_zip_centroids LIMIT 5"),
     )
 
-    # Nearest station per ZIP using Haversine distance
+    # 7b) Nearest station per ZIP (CROSS JOIN + Haversine)
     run(conn, "DROP TABLE IF EXISTS supplier_nearest_station")
+    idx_key, ts_key = detect_station_keys(conn)  # e.g., NOAA_WEATHER_STATION_ID in both
+    q_idx, q_ts = q_ident(idx_key), q_ident(ts_key)
+
     run(
         conn,
-        """
+        f"""
         CREATE TABLE supplier_nearest_station AS
         WITH pairs AS (
           SELECT
             c.ZIP,
-            s.STATION_ID,
+            s.{q_idx} AS STATION_ID,
             s.LATITUDE  AS s_lat,
             s.LONGITUDE AS s_lon,
             c.lat       AS z_lat,
@@ -529,7 +691,7 @@ def step_7_weather(conn):
               )
             ) AS km
           FROM supplier_zip_centroids c
-          JOIN WEATHER__ENVIRONMENT.CYBERSYN.NOAA_WEATHER_STATION_INDEX s
+          CROSS JOIN WEATHER__ENVIRONMENT.CYBERSYN.NOAA_WEATHER_STATION_INDEX s
         )
         SELECT ZIP, STATION_ID, km
         FROM (
@@ -537,7 +699,7 @@ def step_7_weather(conn):
           FROM pairs
         )
         WHERE rn = 1
-    """,
+        """,
     )
     print(
         "nearest station sample:",
@@ -547,8 +709,12 @@ def step_7_weather(conn):
         ),
     )
 
-    high_col = detect_high_temp_column(conn)
-    print("Using high-temp column:", high_col)
+    # 7b) Build daily ZIP weather from normalized time-series:
+    # - DATE/DATETIME live in columns like DATE or DATETIME → detect and cast
+    # - temperature value is in VALUE
+    # - choose rows where VARIABLE or VARIABLE_NAME indicate daily max temperature
+    date_expr, date_col = detect_timeseries_date_expr(conn)
+    print("Using timeseries date column:", date_col)
 
     run(conn, "DROP TABLE IF EXISTS supplier_zip_code_weather")
     run(
@@ -557,34 +723,41 @@ def step_7_weather(conn):
         CREATE TABLE supplier_zip_code_weather AS
         SELECT
           n.ZIP,
-          t.OBSERVATION_DATE::DATE AS DATE,
-          t.{high_col}             AS HIGH_TEMP
+          {date_expr}               AS DATE,
+          /* Single value per ZIP x DATE: if multiple match, take the max */
+          MAX(t.VALUE)              AS HIGH_TEMP
         FROM supplier_nearest_station n
         JOIN WEATHER__ENVIRONMENT.CYBERSYN.NOAA_WEATHER_METRICS_TIMESERIES t
-          ON t.STATION_ID = n.STATION_ID
-        WHERE t.{high_col} IS NOT NULL
-    """,
+          ON t.{q_ts} = n.STATION_ID
+        WHERE t.VALUE IS NOT NULL
+          AND (
+                 UPPER(t.VARIABLE) IN ('TMAX','DAILY_MAX_TEMPERATURE','MAX_TEMP','TMAX_DAILY')
+              OR (UPPER(t.VARIABLE_NAME) LIKE '%MAX%' AND UPPER(t.VARIABLE_NAME) LIKE '%TEMP%')
+          )
+        GROUP BY n.ZIP, {date_expr}
+        """,
     )
     print(
         "weather sample:",
-        fetchall(conn, "SELECT * FROM supplier_zip_code_weather ORDER BY DATE LIMIT 5"),
+        fetchall(
+            conn, "SELECT * FROM supplier_zip_code_weather ORDER BY DATE, ZIP LIMIT 5"
+        ),
     )
 
 
-# ---------- STEP 8: Final join ----------
+# ===========================================
+# Q8 Final join (PO+Invoice + supplier + weather)
+# Only include transactions with matching temperature readings
+# ===========================================
 def step_8_final_join(conn):
-    print("\n=== STEP 8: Final join (PO+Invoice + supplier_case + weather) ===")
+    print("\n=== Q8: Final join (PO+Invoice + supplier_case + weather) ===")
     run(
         conn,
         """
         CREATE OR REPLACE TABLE final_purchase_weather AS
         SELECT
-          poi.PurchaseOrderID,
-          poi.SupplierID,
-          poi.TransactionDate,
-          poi.POAmount,
-          poi.AmountExcludingTax,
-          poi.invoiced_vs_quoted,
+          poi.PurchaseOrderID, poi.SupplierID, poi.TransactionDate,
+          poi.POAmount, poi.AmountExcludingTax, poi.invoiced_vs_quoted,
           sc.PostalPostalCode AS ZIP,
           w.DATE              AS WeatherDate,
           w.HIGH_TEMP
@@ -609,22 +782,24 @@ def step_8_final_join(conn):
     )
 
 
-# ---------- Main ----------
+# ================
+# Orchestrator
+# ================
 def main():
     print("=== START case_all_in_one.py ===")
     with connect() as conn:
         ensure_context(conn)
 
         if RUN_PURCHASES:
-            step_1_and_2_purchases(conn)
+            step_1_and_2_purchases(conn)  # Q1–Q2
         if RUN_INVOICES:
-            step_3_to_5_invoices_and_join(conn)
+            step_3_to_5_invoices_and_join(conn)  # Q3–Q5
         if RUN_SUPPLIER_CASE:
-            step_6_supplier_case(conn)
+            step_6_supplier_case(conn)  # Q6
         if RUN_ZCTA_WEATHER:
-            step_7_weather(conn)
+            step_7_weather(conn)  # Q7
         if RUN_FINAL_JOIN:
-            step_8_final_join(conn)
+            step_8_final_join(conn)  # Q8
 
         ctx = fetchall(
             conn, "SELECT CURRENT_WAREHOUSE(), CURRENT_DATABASE(), CURRENT_SCHEMA()"
